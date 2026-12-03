@@ -5,7 +5,6 @@ import TradeOfferManager, { CustomError, EconItem } from '@tf2autobot/tradeoffer
 import SteamCommunity from '@tf2autobot/steamcommunity';
 import SteamTotp from 'steam-totp';
 import ListingManager, { Listing } from '@tf2autobot/bptf-listings';
-import PriceDBStoreManager from './PriceDBStoreManager';
 import ManncoStoreManager, { ManncoPricelistItem, ManncoRateLimitError } from './ManncoStoreManager';
 import sendManncoTransaction from './DiscordWebhook/sendManncoTransaction';
 import JournalTfManager from './JournalTfManager';
@@ -22,7 +21,7 @@ import fs from 'fs';
 import path from 'path';
 import * as files from '../lib/files';
 import { isUsableRefreshToken } from '../lib/refreshToken';
-import { setupCrit } from '../lib/critSetup';
+import { setupEveryDay } from '../lib/everyDaySetup';
 import { getSteamMaintenanceDelay } from '../lib/steamMaintenance';
 import handleCallback from '../lib/tools/handleCallback';
 
@@ -68,12 +67,6 @@ type EasyCopyPasteInstance = {
 
 const EasyCopyPasteCtor = EasyCopyPaste as unknown as new () => EasyCopyPasteInstance;
 
-// Temporary kill switch for the PriceDB Store / crit.tf integration.
-const PRICEDB_STORE_ENABLED = false;
-
-type PriceDBListingEvent = { id: string };
-type PriceDBInventoryRefreshedEvent = { itemCount: number; refreshCount: number };
-
 const TRADE_OFFER_URL_RETRY_BASE_DELAY = 5 * 1000;
 const TRADE_OFFER_URL_RETRY_MAX_DELAY = 5 * 60 * 1000;
 
@@ -108,8 +101,6 @@ export default class Bot {
     tradeOfferUrl: string;
 
     listingManager: ListingManager;
-
-    pricedbStoreManager: PriceDBStoreManager;
 
     manncoStoreManager: ManncoStoreManager;
 
@@ -357,7 +348,7 @@ export default class Bot {
         // ECP --END--
 
         this.bptf = new BptfLogin();
-        this.tf2 = new TF2(this.client);
+        this.tf2 = new TF2(this.client, { loadItemSchema: false });
         this.friends = new Friends(this);
         this.groups = new Groups(this);
         this.trades = new Trades(this);
@@ -411,28 +402,6 @@ export default class Bot {
 
     get getAdmins(): SteamID[] {
         return this.admins;
-    }
-
-    /**
-     * Get the crit.tf store URL with cached slug if available, otherwise steamID-based URL
-     */
-    getPricedbStoreUrl(): string {
-        if (!this.client.steamID) {
-            log.warn('Cannot get PriceDB store URL: not logged in to Steam');
-            return 'https://crit.tf';
-        }
-
-        const steamID = this.client.steamID.getSteamID64();
-        const fallbackUrl = `https://crit.tf/store?id=${steamID}`;
-
-        if (this.pricedbStoreManager) {
-            const cachedUrl = this.pricedbStoreManager.getCachedStoreURL();
-            if (cachedUrl) {
-                return cachedUrl;
-            }
-        }
-
-        return fallbackUrl;
     }
 
     isWhitelisted(steamID: SteamID | string): boolean {
@@ -594,7 +563,7 @@ export default class Bot {
 
     async halt(): Promise<boolean> {
         this.halted = true;
-        this.listings.stopNextCritCheckout();
+        this.listings.stopEveryDayCheckout();
         clearInterval(this.steamGamePresenceInterval);
         this.steamGamePresenceInterval = null;
 
@@ -641,7 +610,7 @@ export default class Bot {
         this.discordBot?.unhalt();
 
         this.startAutoRefreshListings();
-        this.listings.startNextCritCheckout();
+        this.listings.startEveryDayCheckout();
 
         return recreateListingsFailed;
     }
@@ -951,7 +920,7 @@ export default class Bot {
                         if (listing.intent === 1 && match !== null && !match.enabled) {
                             log.debug(`Intent sell, removed because not selling: ${match.sku}`);
                             listing.remove();
-                            this.listings.scheduleNextCritSync();
+                            this.listings.scheduleEveryDaySync();
                         }
 
                         listings[listingSKU] = (listings[listingSKU] ?? []).concat(listing);
@@ -1228,25 +1197,25 @@ export default class Bot {
                         });
                     },
                     (callback: Callback): void => {
-                        if (!this.options.nextCritEnable) return callback(null);
-                        log.info('Setting up Crit TF...');
+                        if (!this.options.everyDayEnable) return callback(null);
+                        log.info('Setting up everyday.tf...');
                         void handleCallback(
-                            setupCrit(
-                                this.options.nextCritApiKey,
+                            setupEveryDay(
+                                this.options.everyDayApiKey,
                                 this.client.steamID.getSteamID64(),
                                 cookies,
                                 getFilesPath(this.options.steamAccountName)
                             )
                                 .then(apiKey => {
-                                    this.options.nextCritApiKey = apiKey;
-                                    this.options.nextCritEnable = true;
-                                    this.listings.configureNextCrit();
-                                    log.info('Crit TF is connected; credentials saved for future starts.');
+                                    this.options.everyDayApiKey = apiKey;
+                                    this.options.everyDayEnable = true;
+                                    this.listings.configureEveryDay();
+                                    log.info('everyday.tf is connected; credentials saved for future starts.');
                                 })
                                 .catch((error: Error) => {
-                                    this.options.nextCritEnable = false;
+                                    this.options.everyDayEnable = false;
                                     log.warn(
-                                        `Crit TF setup failed: ${error.message} Continuing without Crit TF; retry setup on the next start.`
+                                        `everyday.tf setup failed: ${error.message} Continuing without everyday.tf; retry setup on the next start.`
                                     );
                                 }),
                             callback
@@ -1435,54 +1404,6 @@ export default class Bot {
                                         }
                                         cb(null);
                                     });
-                                },
-                                (cb: Callback): void => {
-                                    if (
-                                        !PRICEDB_STORE_ENABLED ||
-                                        !this.options.pricedbStoreApiKey ||
-                                        !this.options.miscSettings.pricedbStore.enable
-                                    ) {
-                                        cb(null);
-                                        return;
-                                    }
-
-                                    if (!this.client.steamID) {
-                                        log.warn('Cannot initialize PriceDB Store Manager: not logged in to Steam');
-                                        cb(null);
-                                        return;
-                                    }
-
-                                    this.pricedbStoreManager = new PriceDBStoreManager(
-                                        this.options.pricedbStoreApiKey,
-                                        this.client.steamID.getSteamID64()
-                                    );
-
-                                    this.pricedbStoreManager.on('listingCreated', (listing: PriceDBListingEvent) => {
-                                        log.debug('PriceDB Store listing created:', listing.id);
-                                    });
-
-                                    this.pricedbStoreManager.on('listingUpdated', (listing: PriceDBListingEvent) => {
-                                        log.debug('PriceDB Store listing updated:', listing.id);
-                                    });
-
-                                    this.pricedbStoreManager.on('listingDeleted', (assetId: string) => {
-                                        log.debug('PriceDB Store listing deleted:', assetId);
-                                    });
-
-                                    this.pricedbStoreManager.on(
-                                        'inventoryRefreshed',
-                                        (evt: PriceDBInventoryRefreshedEvent) => {
-                                            log.info(
-                                                `PriceDB Store inventory refreshed: ${evt.itemCount} items (${evt.refreshCount}/25 today)`
-                                            );
-                                        }
-                                    );
-
-                                    this.pricedbStoreManager.on('error', (err: unknown) => {
-                                        log.error('PriceDB Store Manager error:', err);
-                                    });
-
-                                    void handleCallback(this.pricedbStoreManager.init(), cb);
                                 },
                                 (cb: Callback): void => {
                                     if (
@@ -1680,7 +1601,7 @@ export default class Bot {
                     void this.checkTradeProtectionAcknowledged();
                     this.manager.pollInterval = 10 * 1000;
                     this.setReady = true;
-                    this.listings.startNextCritCheckout();
+                    this.listings.startEveryDayCheckout();
                     this.handler.onReady();
                     this.trades.startPollWatchdog();
                     this.manager.doPoll();
@@ -1977,7 +1898,7 @@ export default class Bot {
 
         if (cachedTradeOfferUrl !== null) {
             this.tradeOfferUrl = cachedTradeOfferUrl;
-            await this.listings.syncNextCritTradeOfferToken();
+            await this.listings.syncEveryDayTradeOfferToken();
             return;
         }
 
@@ -2002,7 +1923,7 @@ export default class Bot {
 
         this.tradeOfferUrl = url;
         this.cacheTradeOfferUrl(url);
-        await this.listings.syncNextCritTradeOfferToken();
+        await this.listings.syncEveryDayTradeOfferToken();
     }
 
     private scheduleTradeOfferUrlRetry(attempt = 1): void {

@@ -395,7 +395,7 @@ export default class MyHandler extends Handler {
             clearInterval(this.pollDataInterval);
         }
 
-        return new Promise(resolve => {
+        return new Promise<void>(resolve => {
             if (this.opt.autokeys.enable) {
                 log.debug('Disabling Autokeys and disabling key entry in the pricelist...');
                 this.autokeys
@@ -409,25 +409,13 @@ export default class MyHandler extends Handler {
                             return resolve();
                         }
 
-                        // Remove backpack.tf listings first and then crit.tf listings
+                        // Remove backpack.tf listings first and then everyday.tf listings
                         this.bot.listings
                             .removeAll()
                             .catch((err: Error) =>
                                 log.warn('Failed to remove all listings on shutdown (autokeys was enabled): ', err)
                             )
-                            .finally(() => {
-                                // Remove crit.tf listings
-                                if (this.bot.pricedbStoreManager) {
-                                    this.bot.pricedbStoreManager
-                                        .deleteAllListings()
-                                        .catch((err: Error) =>
-                                            log.warn('Failed to remove pricedb.io listings on shutdown: ', err)
-                                        )
-                                        .finally(() => resolve());
-                                } else {
-                                    resolve();
-                                }
-                            });
+                            .finally(() => resolve());
                     });
             } else {
                 if (!this.bot.listingManager || this.bot.listingManager.ready !== true) {
@@ -439,18 +427,11 @@ export default class MyHandler extends Handler {
                 this.bot.listings
                     .removeAll()
                     .catch((err: Error) => log.warn('Failed to remove all listings on shutdown: ', err))
-                    .finally(() => {
-                        // Remove crit.tf listings
-                        if (this.bot.pricedbStoreManager) {
-                            this.bot.pricedbStoreManager
-                                .deleteAllListings()
-                                .catch((err: Error) => log.warn('Failed to remove crit.tf listings on shutdown: ', err))
-                                .finally(() => resolve());
-                        } else {
-                            resolve();
-                        }
-                    });
+                    .finally(() => resolve());
             }
+        }).then(async () => {
+            // Flush the latest history after shutdown mutations, including when autokeys is disabled.
+            if (this.bot.pricelist) await this.savePricelist(this.bot.pricelist.getPrices);
         });
     }
 
@@ -2388,17 +2369,6 @@ export default class MyHandler extends Handler {
                 // Update listings
                 updateListings(offer, this.bot, highValue);
 
-                // Refresh pricedb.io inventory after trade if enabled
-                if (
-                    this.bot.pricedbStoreManager &&
-                    this.opt.miscSettings.pricedbStore.enable &&
-                    this.opt.miscSettings.pricedbStore.enableInventoryRefresh
-                ) {
-                    this.bot.pricedbStoreManager.refreshInventory().catch(err => {
-                        log.warn('Failed to refresh pricedb.io inventory after trade:', err);
-                    });
-                }
-
                 // Invite to group
                 this.inviteToGroups(offer.partner);
 
@@ -2560,7 +2530,6 @@ export default class MyHandler extends Handler {
                             ? this.opt.customMessage.welcome
                                   .replace(/%name%/g, '')
                                   .replace(/%admin%/g, isAdmin ? '!help' : '!how2trade')
-                                  .replace(/%pricedb_store%/g, this.bot.getPricedbStoreUrl())
                             : `Hi! If you don't know how things work, please type "!${isAdmin ? 'help' : 'how2trade'}"`
                     );
                 }
@@ -2587,7 +2556,6 @@ export default class MyHandler extends Handler {
                     ? this.opt.customMessage.welcome
                           .replace(/%name%/g, friend.player_name)
                           .replace(/%admin%/g, isAdmin ? '!help' : '!how2trade')
-                          .replace(/%pricedb_store%/g, this.bot.getPricedbStoreUrl())
                     : `Hi ${friend.player_name}! If you don't know how things work, please type ` +
                           `"!${isAdmin ? 'help' : 'how2trade'}"`
             );
@@ -2734,7 +2702,7 @@ export default class MyHandler extends Handler {
     }
 
     onPollData(pollData: PollData): void {
-        files.writeFile(this.paths.files.pollData, pollData, true).catch(err => {
+        files.writeLatestJson(this.paths.files.pollData, pollData).catch(err => {
             log.warn('Failed to save polldata: ', err);
         });
     }
@@ -2754,7 +2722,16 @@ export default class MyHandler extends Handler {
          *
          * This will also save the "name" property. I think it's okay.
          */
-        files.writeFile(this.paths.files.pricelist, pricelist, true).catch(err => {
+        await this.savePricelist(pricelist);
+    }
+
+    private async savePricelist(pricelist: PricesObject): Promise<void> {
+        // A startup failure can trigger shutdown before the saved entries have been loaded.
+        if (!this.bot.pricelist?.isLoaded) {
+            return;
+        }
+
+        await files.writeFile(this.paths.files.pricelist, pricelist, true).catch(err => {
             log.warn('Failed to save pricelist: ', err);
         });
     }
@@ -2848,7 +2825,7 @@ export default class MyHandler extends Handler {
         }
     }
 
-    onItemBroadcast(message: string, username: string, wasDestruction: boolean, defindex: number): void {
+    onItemBroadcast(message: string | null, username: string, wasDestruction: boolean, defindex: number): void {
         if (
             this.opt.discordWebhook.sendTf2Events.itemBroadcast.enable &&
             this.opt.discordWebhook.sendTf2Events.itemBroadcast.url !== ''
